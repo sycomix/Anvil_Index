@@ -1,55 +1,21 @@
 """End-to-end fixture forge, search, link and uninstall test."""
-import json
 import os
 import subprocess
-import sys
 import unittest
-from pathlib import Path
 
-from anvil import Anvil, shell_quote
-from tests.helpers import TempAnvilRoot
-
-
-MAKE_BIN_SCRIPT = '''\
-import os
-import stat
-import sys
-from pathlib import Path
-
-prefix = Path(sys.argv[1])
-bin_dir = prefix / "bin"
-bin_dir.mkdir(parents=True, exist_ok=True)
-if os.name == "nt":
-    target = bin_dir / "hello.bat"
-    target.write_text("@echo off\\necho hello-from-anvil\\n", encoding="utf-8")
-else:
-    target = bin_dir / "hello"
-    target.write_text("#!/bin/sh\\necho hello-from-anvil\\n", encoding="utf-8")
-    target.chmod(target.stat().st_mode | stat.S_IXUSR)
-'''
+from anvil import Anvil
+from tests.helpers import TempAnvilRoot, write_formula_project
 
 
 class TestForgeEndToEnd(unittest.TestCase):
     def setUp(self) -> None:
         self.anvil = TempAnvilRoot(self)
         self.project = self.anvil.tmp / "hello"
-        self.project.mkdir()
-        (self.project / "make_bin.py").write_text(MAKE_BIN_SCRIPT, encoding="utf-8")
-        (self.project / "anvil.json").write_text(
-            json.dumps({
-                "name": "hello",
-                "binaries": ["hello"],
-                "build": {
-                    "common": [
-                        f"{shell_quote(sys.executable)} make_bin.py {{PREFIX}}",
-                    ]
-                },
-            }),
-            encoding="utf-8",
-        )
+        write_formula_project(self.project, name="hello")
 
     def test_forge_search_run_uninstall(self) -> None:
-        a = Anvil()
+        a = Anvil(root=self.anvil.root)
+        a.auto_submit = False
         a.forge(str(self.project), check_release=False)
 
         install_path = self.anvil.install / "hello"
@@ -77,7 +43,7 @@ class TestForgeEndToEnd(unittest.TestCase):
     def test_uninstall_traversal_is_refused(self) -> None:
         outside = self.anvil.tmp / "outside"
         outside.mkdir()
-        a = Anvil()
+        a = Anvil(root=self.anvil.root)
         a.uninstall("../outside")
         self.assertTrue(outside.exists())
 

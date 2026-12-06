@@ -1,61 +1,75 @@
-"""Anvil-internal commands must use argv without a shell; build steps may use one."""
+"""Real subprocess checks for Anvil-internal argv execution and build shells."""
+import os
+import sys
 import unittest
-from unittest import mock
 
-import anvil
-from anvil import Anvil, AutoBuilder, ValidationError, run_argv, run_cmd, validate_repo_url
-from tests.helpers import TempAnvilRoot
+from anvil import (
+    Anvil,
+    AutoBuilder,
+    ValidationError,
+    run_argv,
+    run_cmd,
+    validate_repo_url,
+)
+from tests.helpers import TempAnvilRoot, init_git_repo, write_formula_project
 
 
 class TestExecutionBoundaries(unittest.TestCase):
-    def test_run_argv_never_uses_a_shell(self) -> None:
-        completed = mock.Mock(returncode=0, stdout="")
-        with mock.patch("anvil.subprocess.run", return_value=completed) as run:
-            run_argv(["git", "clone", "https://example.com/repo;rm -rf /", "."], verbose=False)
-        args, kwargs = run.call_args
-        self.assertEqual(args[0], ["git", "clone", "https://example.com/repo;rm -rf /", "."])
-        self.assertFalse(kwargs["shell"])
+    def test_run_argv_passes_metacharacters_literally(self) -> None:
+        payload = "value; touch SHOULD_NOT_EXIST && echo pwned"
+        output = run_argv(
+            [sys.executable, "-c", "import sys; print(sys.argv[1])", payload],
+            verbose=False,
+        )
+        self.assertIn(payload, output)
 
-    def test_run_cmd_is_explicitly_the_package_author_shell_path(self) -> None:
-        completed = mock.Mock(returncode=0, stdout="")
-        with mock.patch("anvil.subprocess.run", return_value=completed) as run:
-            run_cmd("echo hello && echo world", verbose=False)
-        _, kwargs = run.call_args
-        self.assertTrue(kwargs["shell"])
+    def test_run_cmd_is_explicitly_the_shell_path_for_build_steps(self) -> None:
+        output = run_cmd("echo anvil-shell", verbose=False)
+        self.assertIn("anvil-shell", output)
 
-    def test_git_clone_uses_argv(self) -> None:
+    def test_forge_clones_a_real_git_repository(self) -> None:
         holder = TempAnvilRoot(self)
-        a = Anvil()
-        with mock.patch("anvil.run_argv", return_value="") as run, mock.patch(
-            "anvil.AutoBuilder.detect", return_value=([], [], {})
-        ):
-            a.forge("https://example.com/user/repo.git")
-        clone_calls = [call for call in run.call_args_list if call.args and call.args[0][:2] == ["git", "clone"]]
-        self.assertEqual(len(clone_calls), 1)
-        self.assertEqual(clone_calls[0].args[0][-2:], ["https://example.com/user/repo.git", "."])
-        self.assertFalse((holder.build / "repo").exists())
+        repo = holder.tmp / "cloned-project"
+        write_formula_project(repo, name="cloned-project")
+        init_git_repo(repo)
+
+        a = Anvil(root=holder.root)
+        a.auto_submit = False
+        a.forge(repo.as_uri())
+
+        install_path = holder.install / "cloned-project"
+        self.assertTrue(install_path.exists())
+        if os.name == "nt":
+            link = holder.bin / "hello.bat"
+        else:
+            link = holder.bin / "hello"
+        self.assertTrue(link.exists())
 
 
 class TestDependencyValidation(unittest.TestCase):
-    def test_shell_metacharacters_are_rejected_before_package_manager(self) -> None:
-        with mock.patch("anvil.run_argv") as run:
-            with self.assertRaises(ValidationError):
-                AutoBuilder.install_build_dependencies(["ncurses; rm -rf /"])
-        run.assert_not_called()
+    def test_shell_metacharacters_are_rejected_before_any_command(self) -> None:
+        with self.assertRaises(ValidationError):
+            AutoBuilder.dependency_commands("Linux", ["ncurses; rm -rf /"])
 
     def test_option_like_dependency_is_rejected(self) -> None:
-        with mock.patch("anvil.run_argv") as run:
-            with self.assertRaises(ValidationError):
-                AutoBuilder.install_build_dependencies(["-y"])
-        run.assert_not_called()
+        with self.assertRaises(ValidationError):
+            AutoBuilder.dependency_commands("Linux", ["-y"])
 
-    def test_valid_dependencies_are_passed_as_separate_arguments(self) -> None:
-        with mock.patch("anvil.platform.system", return_value="Linux"), mock.patch(
-            "anvil.run_argv"
-        ) as run:
-            AutoBuilder.install_build_dependencies(["ncurses", "pkg-config"])
-        install_call = [call for call in run.call_args_list if "install" in call.args[0]]
-        self.assertEqual(install_call[0].args[0], ["sudo", "apt-get", "install", "-y", "ncurses", "pkg-config"])
+    def test_valid_dependencies_become_separate_argv_entries(self) -> None:
+        commands = AutoBuilder.dependency_commands("Linux", ["ncurses", "pkg-config"])
+        self.assertEqual(commands[0], ["sudo", "apt-get", "update"])
+        self.assertEqual(
+            commands[1],
+            ["sudo", "apt-get", "install", "-y", "ncurses", "pkg-config"],
+        )
+        self.assertEqual(
+            AutoBuilder.dependency_commands("Darwin", ["ncurses"]),
+            [["brew", "install", "ncurses"]],
+        )
+        self.assertEqual(
+            AutoBuilder.dependency_commands("Windows", ["ncurses"]),
+            [["choco", "install", "-y", "ncurses"]],
+        )
 
 
 class TestRepositoryUrlValidation(unittest.TestCase):

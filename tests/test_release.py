@@ -1,15 +1,21 @@
-"""Prebuilt release opt-in, architecture matching, integrity and extraction tests."""
+"""Prebuilt release opt-in, matching, integrity and extraction tests.
+
+The network path is exercised against a real local HTTP server serving release
+metadata and assets; no urllib calls are mocked.
+"""
 import hashlib
 import io
 import json
+import platform
 import tarfile
 import tempfile
+import threading
 import unittest
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest import mock
+from typing import Dict, List
 
-import anvil
 from anvil import (
     Anvil,
     _asset_name_matches_platform,
@@ -18,7 +24,74 @@ from anvil import (
     _verify_file_checksum,
     check_for_release,
 )
-from tests.helpers import TempAnvilRoot
+from tests.helpers import TempAnvilRoot, write_formula_project
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.server.requests.append(self.path)  # type: ignore[attr-defined]
+        body = self.server.routes.get(self.path)  # type: ignore[attr-defined]
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+class ReleaseServer:
+    """A real local HTTP server whose routes can be filled after binding."""
+
+    def __init__(self) -> None:
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd.routes = {}  # type: ignore[attr-defined]
+        self.httpd.requests = []  # type: ignore[attr-defined]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self.httpd.server_address[:2]
+        return f"http://{host}:{port}"
+
+    @property
+    def requests(self) -> List[str]:
+        return self.httpd.requests  # type: ignore[attr-defined]
+
+    def route(self, path: str, body: bytes) -> None:
+        self.httpd.routes[path] = body  # type: ignore[attr-defined]
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+def host_asset_name(name: str = "tool") -> str:
+    system = platform.system().lower()
+    if system.startswith("win"):
+        os_token = "windows"
+    elif system == "darwin":
+        os_token = "darwin"
+    else:
+        os_token = "linux"
+    machine = platform.machine().lower()
+    arch_token = "aarch64" if machine in ("aarch64", "arm64") else "x86_64"
+    return f"{name}-{os_token}-{arch_token}.zip"
+
+
+def make_zip(entries: Dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buffer.getvalue()
 
 
 class TestAssetMatching(unittest.TestCase):
@@ -83,83 +156,161 @@ class TestArchiveContainment(unittest.TestCase):
             self.assertEqual((dest / "bin" / "tool").read_text(encoding="utf-8"), "ok")
 
 
-class TestReleaseOptIn(unittest.TestCase):
-    def setUp(self) -> None:
-        self.anvil = TempAnvilRoot(self)
-        self.project = self.anvil.tmp / "project"
-        self.project.mkdir()
-        (self.project / "anvil.json").write_text(json.dumps({"build": {"common": []}}), encoding="utf-8")
-
-    def test_plain_forge_never_consults_releases(self) -> None:
-        a = Anvil()
-        with mock.patch("anvil.check_for_release") as release:
-            a.forge(str(self.project))
-        release.assert_not_called()
-
-    def test_opt_in_consults_releases(self) -> None:
-        a = Anvil()
-        with mock.patch("anvil.check_for_release", return_value=True) as release:
-            a.forge(str(self.project), check_release=True)
-        release.assert_called_once()
-        self.assertFalse((self.anvil.install / "project").exists())
-
-
 class TestReleaseDownload(unittest.TestCase):
     def setUp(self) -> None:
         self.anvil = TempAnvilRoot(self)
+        self.server = ReleaseServer()
+        self.addCleanup(self.server.close)
+        self.install_dir = self.anvil.install
+        self.api_path = "/repos/user/tool/releases/latest"
 
-    def _api_response(self, assets):
-        response = mock.MagicMock()
-        response.status = 200
-        response.read.return_value = json.dumps({"assets": assets}).encode("utf-8")
-        context = mock.MagicMock()
-        context.__enter__.return_value = response
-        return context
+    def configure(self, assets: List[Dict[str, object]]) -> None:
+        self.server.route(self.api_path, json.dumps({"assets": assets}).encode("utf-8"))
+
+    def asset(self, name: str, body: bytes, **extra: object) -> Dict[str, object]:
+        path = f"/assets/{name}"
+        self.server.route(path, body)
+        value: Dict[str, object] = {
+            "name": name,
+            "browser_download_url": f"{self.server.base_url}{path}",
+        }
+        value.update(extra)
+        return value
 
     def test_checksum_mismatch_is_refused(self) -> None:
-        asset = {
-            "name": "tool-linux-x86_64.tar.gz",
-            "browser_download_url": "https://example.com/tool.tar.gz",
-            "digest": "sha256:" + "0" * 64,
-        }
-        with mock.patch("anvil.platform.system", return_value="Linux"), mock.patch(
-            "anvil.platform.machine", return_value="x86_64"
-        ), mock.patch("anvil.urllib.request.urlopen", return_value=self._api_response([asset])), mock.patch(
-            "anvil.urllib.request.urlretrieve", side_effect=lambda url, path: Path(path).write_bytes(b"payload")
-        ):
-            self.assertFalse(check_for_release("https://github.com/user/tool"))
-        self.assertFalse((self.anvil.install / "tool").exists())
+        asset = self.asset(
+            "tool-linux-x86_64.tar.gz",
+            b"payload",
+            digest="sha256:" + "0" * 64,
+        )
+        self.configure([asset])
+        self.assertFalse(
+            check_for_release(
+                "https://github.com/user/tool",
+                system="Linux",
+                machine="x86_64",
+                install_dir=self.install_dir,
+                api_base=self.server.base_url,
+            )
+        )
+        self.assertFalse((self.install_dir / "tool").exists())
 
     def test_wrong_architecture_asset_is_not_downloaded(self) -> None:
-        asset = {
-            "name": "tool-linux-aarch64.tar.gz",
-            "browser_download_url": "https://example.com/tool.tar.gz",
-        }
-        with mock.patch("anvil.platform.system", return_value="Linux"), mock.patch(
-            "anvil.platform.machine", return_value="x86_64"
-        ), mock.patch("anvil.urllib.request.urlopen", return_value=self._api_response([asset])), mock.patch(
-            "anvil.urllib.request.urlretrieve"
-        ) as retrieve:
-            self.assertFalse(check_for_release("https://github.com/user/tool"))
-        retrieve.assert_not_called()
+        asset = self.asset("tool-linux-aarch64.tar.gz", b"payload")
+        self.configure([asset])
+        self.assertFalse(
+            check_for_release(
+                "https://github.com/user/tool",
+                system="Linux",
+                machine="x86_64",
+                install_dir=self.install_dir,
+                api_base=self.server.base_url,
+            )
+        )
+        self.assertIn(self.api_path, self.server.requests)
+        self.assertNotIn("/assets/tool-linux-aarch64.tar.gz", self.server.requests)
+        self.assertFalse((self.install_dir / "tool").exists())
 
     def test_traversal_archive_is_rejected(self) -> None:
-        asset = {
-            "name": "tool-linux-x86_64.zip",
-            "browser_download_url": "https://example.com/tool.zip",
-        }
+        asset = self.asset(
+            "tool-linux-x86_64.zip",
+            make_zip({"../evil.txt": b"pwned"}),
+        )
+        self.configure([asset])
+        self.assertFalse(
+            check_for_release(
+                "https://github.com/user/tool",
+                system="Linux",
+                machine="x86_64",
+                install_dir=self.install_dir,
+                api_base=self.server.base_url,
+            )
+        )
+        self.assertFalse((self.install_dir / "tool").exists())
 
-        def write_zip(url: str, path: str) -> None:
-            with zipfile.ZipFile(path, "w") as zf:
-                zf.writestr("../evil.txt", "pwned")
+    def test_verified_asset_installs(self) -> None:
+        payload = make_zip({"bin/tool": b"working\n"})
+        digest = hashlib.sha256(payload).hexdigest()
+        asset = self.asset(
+            "tool-linux-x86_64.zip",
+            payload,
+            digest=f"sha256:{digest}",
+        )
+        self.configure([asset])
+        self.assertTrue(
+            check_for_release(
+                "https://github.com/user/tool",
+                system="Linux",
+                machine="x86_64",
+                install_dir=self.install_dir,
+                api_base=self.server.base_url,
+            )
+        )
+        self.assertEqual(
+            (self.install_dir / "tool" / "bin" / "tool").read_text(encoding="utf-8"),
+            "working\n",
+        )
 
-        with mock.patch("anvil.platform.system", return_value="Linux"), mock.patch(
-            "anvil.platform.machine", return_value="x86_64"
-        ), mock.patch("anvil.urllib.request.urlopen", return_value=self._api_response([asset])), mock.patch(
-            "anvil.urllib.request.urlretrieve", side_effect=write_zip
-        ):
-            self.assertFalse(check_for_release("https://github.com/user/tool"))
-        self.assertFalse((self.anvil.install / "tool").exists())
+    def test_unverified_asset_installs_after_warning(self) -> None:
+        asset = self.asset("tool-linux-x86_64.zip", make_zip({"bin/tool": b"unverified\n"}))
+        self.configure([asset])
+        self.assertTrue(
+            check_for_release(
+                "https://github.com/user/tool",
+                system="Linux",
+                machine="x86_64",
+                install_dir=self.install_dir,
+                api_base=self.server.base_url,
+            )
+        )
+        self.assertTrue((self.install_dir / "tool" / "bin" / "tool").exists())
+
+
+class TestForgeReleaseOptIn(unittest.TestCase):
+    def setUp(self) -> None:
+        self.anvil = TempAnvilRoot(self)
+        self.server = ReleaseServer()
+        self.addCleanup(self.server.close)
+
+    def test_plain_forge_never_consults_releases(self) -> None:
+        project = self.anvil.tmp / "plain-project"
+        write_formula_project(project, name="plain-project")
+        a = Anvil(root=self.anvil.root)
+        a.auto_submit = False
+        a.forge(str(project), release_api_base=self.server.base_url)
+        self.assertEqual(self.server.requests, [])
+        self.assertTrue((self.anvil.install / "plain-project").exists())
+
+    def test_opt_in_release_installs_without_cloning(self) -> None:
+        asset_name = host_asset_name("tool")
+        payload = make_zip({"bin/tool": b"prebuilt\n"})
+        digest = hashlib.sha256(payload).hexdigest()
+        self.server.route(
+            "/repos/user/tool/releases/latest",
+            json.dumps(
+                {
+                    "assets": [
+                        {
+                            "name": asset_name,
+                            "browser_download_url": f"{self.server.base_url}/assets/{asset_name}",
+                            "digest": f"sha256:{digest}",
+                        }
+                    ]
+                }
+            ).encode("utf-8"),
+        )
+        self.server.route(f"/assets/{asset_name}", payload)
+        a = Anvil(root=self.anvil.root)
+        a.auto_submit = False
+        a.forge(
+            "https://github.com/user/tool",
+            check_release=True,
+            release_api_base=self.server.base_url,
+        )
+        installed = self.anvil.install / "tool" / "bin" / "tool"
+        self.assertTrue(installed.exists())
+        self.assertEqual(installed.read_text(encoding="utf-8"), "prebuilt\n")
+        self.assertIn(f"/assets/{asset_name}", self.server.requests)
 
 
 if __name__ == "__main__":

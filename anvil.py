@@ -651,11 +651,21 @@ def _safe_extract_archive(archive: Path, destination: Path) -> None:
     raise shutil.ReadError(f"unsupported archive format: {archive}")
 
 
-def check_for_release(target: str) -> bool:
+def check_for_release(
+    target: str,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+    install_dir: Optional[Path] = None,
+    api_base: Optional[str] = None,
+) -> bool:
     """Install a prebuilt GitHub release asset for ``target`` when explicitly allowed.
 
     This helper is only called by ``Anvil.forge(..., check_release=True)``.
     It never raises on network errors.  Source builds remain the default.
+
+    ``system``, ``machine``, ``install_dir`` and ``api_base`` are injectable so
+    tests can exercise the real download/extract path against a local HTTP
+    server and a temporary install prefix instead of mocking urllib.
     """
     owner_repo = _normalize_github_owner_repo(target) if isinstance(target, str) else None
     if owner_repo:
@@ -668,7 +678,8 @@ def check_for_release(target: str) -> bool:
     except ValidationError:
         return False
 
-    install_path = INSTALL_DIR / name
+    target_install_dir = Path(install_dir) if install_dir is not None else INSTALL_DIR
+    install_path = target_install_dir / name
     # If already installed locally, skip build
     if install_path.exists() and any(install_path.iterdir()):
         Colors.print(f"Found existing installation for {name}; skipping release check.", Colors.OKGREEN)
@@ -678,7 +689,8 @@ def check_for_release(target: str) -> bool:
     if not owner_repo:
         return False
 
-    api_url = f"https://api.github.com/repos/{owner_repo}/releases/latest"
+    api_root = api_base or os.environ.get('ANVIL_GITHUB_API_BASE') or 'https://api.github.com'
+    api_url = f"{api_root.rstrip('/')}/repos/{owner_repo}/releases/latest"
     try:
         headers = {'User-Agent': 'anvil-release-check/1.0'}
         token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
@@ -698,7 +710,7 @@ def check_for_release(target: str) -> bool:
     assets = data.get('assets', []) or []
     for asset in assets:
         asset_name = asset.get('name') or ''
-        if not _asset_name_matches_platform(asset_name):
+        if not _asset_name_matches_platform(asset_name, system, machine):
             continue
         download_url = asset.get('browser_download_url')
         if not download_url:
@@ -1172,26 +1184,44 @@ class AutoBuilder:
         return [AutoBuilder._copy_all], [], metadata
 
     @staticmethod
-    def install_build_dependencies(deps: Sequence[str]) -> None:
-        """Install build dependencies through an argv-based package-manager call.
+    def dependency_commands(system: str, deps: Sequence[str]) -> List[List[str]]:
+        """Return the exact argv commands used to install build dependencies.
+
+        Names are validated before any command is produced so a formula cannot
+        inject a second command or pass an option-like value to apt/brew/choco.
+        """
+        validated = [validate_dependency_name(dep) for dep in deps]
+        if not validated:
+            return []
+        if system == "Linux":
+            return [
+                ["sudo", "apt-get", "update"],
+                ["sudo", "apt-get", "install", "-y", *validated],
+            ]
+        if system == "Darwin":
+            return [["brew", "install", *validated]]
+        if system == "Windows":
+            return [["choco", "install", "-y", *validated]]
+        return []
+
+    @staticmethod
+    def install_build_dependencies(deps: Sequence[str], system: Optional[str] = None) -> None:
+        """Install build dependencies through argv-based package-manager calls.
 
         Names are validated first so a formula cannot inject a second command
         or pass an option-like value to apt/brew/choco.
         """
         if not deps:
             return
+        target_system = system or platform.system()
+        commands = AutoBuilder.dependency_commands(target_system, deps)
         validated = [validate_dependency_name(dep) for dep in deps]
         Colors.print(f"Installing build dependencies: {', '.join(validated)}", Colors.OKBLUE)
-        system = platform.system()
-        if system == "Linux":
-            run_argv(["sudo", "apt-get", "update"])
-            run_argv(["sudo", "apt-get", "install", "-y", *validated])
-        elif system == "Darwin":
-            run_argv(["brew", "install", *validated])
-        elif system == "Windows":
-            run_argv(["choco", "install", "-y", *validated])
-        else:
+        if not commands:
             Colors.print("Unknown platform for dependency installation.", Colors.WARNING)
+            return
+        for command in commands:
+            run_argv(command)
 
     # Removed from AutoBuilder; housekeeping belongs on the Anvil instance
 
@@ -1375,17 +1405,19 @@ class AutoBuilder:
 
 class RepoIndex:
     """Manage the local sqlite index of repository metadata and sync with the central index."""
-    def __init__(self) -> None:
-        self.db_path = INDEX_DIR / "index.db"
+    def __init__(self, index_dir: Optional[Path] = None, repo_url: Optional[str] = None) -> None:
+        self.index_dir = Path(index_dir) if index_dir is not None else INDEX_DIR
+        self.repo_url = repo_url or INDEX_REPO_URL
+        self.db_path = self.index_dir / "index.db"
         self._ensure_exists()
 
     def _ensure_exists(self) -> None:
-        if not INDEX_DIR.exists():
-            INDEX_DIR.mkdir(parents=True, exist_ok=True)
+        if not self.index_dir.exists():
+            self.index_dir.mkdir(parents=True, exist_ok=True)
             try:
                 # Try to clone index, but don't fail if offline/empty
-                validate_repo_url(INDEX_REPO_URL)
-                run_argv(["git", "clone", INDEX_REPO_URL, "."], cwd=INDEX_DIR, verbose=False)
+                validate_repo_url(self.repo_url)
+                run_argv(["git", "clone", self.repo_url, "."], cwd=self.index_dir, verbose=False)
             except (CommandExecutionError, ValidationError, OSError):
                 # Ignore clone errors (no network or git missing)
                 pass
@@ -1567,17 +1599,17 @@ class RepoIndex:
         """
         Colors.print("Repairing local index (reclone)...", Colors.HEADER)
         try:
-            validate_repo_url(INDEX_REPO_URL)
-            for p in INDEX_DIR.iterdir():
-                safe_rmtree(p, allowed_parent=INDEX_DIR)
-            run_argv(["git", "clone", INDEX_REPO_URL, "."], cwd=INDEX_DIR, verbose=False)
+            validate_repo_url(self.repo_url)
+            for p in self.index_dir.iterdir():
+                safe_rmtree(p, allowed_parent=self.index_dir)
+            run_argv(["git", "clone", self.repo_url, "."], cwd=self.index_dir, verbose=False)
             Colors.print("Local index repaired (recloned).", Colors.OKGREEN)
         except (OSError, CommandExecutionError, ValidationError) as e:
             logger.warning("Index repair failed: %s", getattr(e, 'stderr', str(e)))
             Colors.print("Index repair failed. You can manually remove ~/.anvil/index and run `anvil update`.", Colors.WARNING)
 
     def _check_database(self, issues: List[str]) -> None:
-        db_path = INDEX_DIR / "index.db"
+        db_path = self.index_dir / "index.db"
         if not db_path.exists():
             issues.append("index.db is missing")
             return
@@ -1610,16 +1642,16 @@ class RepoIndex:
         - issues is a list of human-readable diagnostic strings.
         """
         issues: List[str] = []
-        if not INDEX_DIR.exists():
-            issues.append(f"Index directory missing: {INDEX_DIR}")
+        if not self.index_dir.exists():
+            issues.append(f"Index directory missing: {self.index_dir}")
             return False, issues
 
-        git_dir = INDEX_DIR / '.git'
+        git_dir = self.index_dir / '.git'
         if not git_dir.exists():
             issues.append(".git directory missing — index not cloned")
         else:
             try:
-                out = run_argv(["git", "rev-parse", "--is-inside-work-tree"], cwd=INDEX_DIR, verbose=False)
+                out = run_argv(["git", "rev-parse", "--is-inside-work-tree"], cwd=self.index_dir, verbose=False)
                 if str(out).strip().lower() != 'true':
                     issues.append("Git reports this is not a work tree")
             except (CommandExecutionError, subprocess.CalledProcessError, OSError) as e:
@@ -1628,7 +1660,7 @@ class RepoIndex:
         self._check_database(issues)
 
         # Report unexpected top-level files which often indicate corruption.
-        top_entries = [p.name for p in INDEX_DIR.iterdir() if p.name != '.git']
+        top_entries = [p.name for p in self.index_dir.iterdir() if p.name != '.git']
         unexpected = sorted(set(top_entries) - EXPECTED_INDEX_ENTRIES)
         if unexpected:
             issues.append(f"Unexpected top-level entries in index: {', '.join(unexpected)}")
@@ -1646,11 +1678,11 @@ class RepoIndex:
         """
         Colors.print("Syncing Central Index...", Colors.HEADER)
 
-        git_dir = INDEX_DIR / ".git"
+        git_dir = self.index_dir / ".git"
         if git_dir.exists():
             # Verify the index dir is a valid git working tree
             try:
-                out = run_argv(["git", "rev-parse", "--is-inside-work-tree"], cwd=INDEX_DIR, verbose=False)
+                out = run_argv(["git", "rev-parse", "--is-inside-work-tree"], cwd=self.index_dir, verbose=False)
                 if str(out).strip().lower() != 'true':
                     raise CommandExecutionError('git rev-parse', 1, out, 'not a work tree')
             except (CommandExecutionError, subprocess.CalledProcessError, OSError) as e:
@@ -1661,7 +1693,7 @@ class RepoIndex:
 
             # If valid, perform a pull
             try:
-                run_argv(["git", "pull"], cwd=INDEX_DIR, verbose=False)
+                run_argv(["git", "pull"], cwd=self.index_dir, verbose=False)
             except (CommandExecutionError, subprocess.CalledProcessError, OSError) as e:
                 logger.warning("Central index sync failed: %s", getattr(e, 'stderr', str(e)))
                 Colors.print("Could not sync central index (network/auth error). This is non-fatal — you can retry later with `anvil update`.", Colors.WARNING)
@@ -1675,21 +1707,26 @@ class RepoIndex:
 
 class Anvil:
     """Main CLI class responsible for forging packages, submitting repos, and housekeeping."""
-    def __init__(self) -> None:
+    def __init__(self, root: Optional[Path] = None) -> None:
+        self.root = Path(root) if root is not None else ANVIL_ROOT
+        self.build_dir = self.root / "build"
+        self.install_dir = self.root / "opt"
+        self.bin_dir = self.root / "bin"
+        self.index_dir = self.root / "index"
         self._setup_dirs()
         self._ensure_path()
-        self.index = RepoIndex()
+        self.index = RepoIndex(index_dir=self.index_dir)
         # Auto-submit repositories to the central index unless disabled via env var
         val = os.environ.get('ANVIL_AUTO_SUBMIT', '1')
         self.auto_submit = str(val).strip().lower() not in ('0', 'false', 'no')
 
     def _setup_dirs(self) -> None:
-        for p in [ANVIL_ROOT, BUILD_DIR, INSTALL_DIR, BIN_DIR, INDEX_DIR]:
+        for p in [self.root, self.build_dir, self.install_dir, self.bin_dir, self.index_dir]:
             p.mkdir(parents=True, exist_ok=True)
 
     def _ensure_path(self) -> None:
-        if str(BIN_DIR) not in os.environ.get("PATH", ""):
-            Colors.print(f"WARNING: Add {BIN_DIR} to your PATH.", Colors.WARNING)
+        if str(self.bin_dir) not in os.environ.get("PATH", ""):
+            Colors.print(f"WARNING: Add {self.bin_dir} to your PATH.", Colors.WARNING)
 
     @staticmethod
     def _name_from_repo_url(url: str) -> str:
@@ -1722,19 +1759,19 @@ class Anvil:
         """
         Colors.print("Running housekeeping...", Colors.HEADER)
 
-        # Clear contents of the build directory but keep the BUILD_DIR itself intact
-        if BUILD_DIR.exists():
-            for child in BUILD_DIR.iterdir():
+        # Clear contents of the build directory but keep the build dir itself intact
+        if self.build_dir.exists():
+            for child in self.build_dir.iterdir():
                 try:
-                    safe_rmtree(child, allowed_parent=BUILD_DIR)
+                    safe_rmtree(child, allowed_parent=self.build_dir)
                 except (OSError, ValueError) as e:
                     Colors.print(f"Failed to remove build entry {child}: {e}", Colors.WARNING)
             Colors.print("Build directory cleaned.", Colors.OKGREEN)
 
         # Remove orphaned binaries (only remove files/symlinks, never directories)
-        installed = {p.name for p in INSTALL_DIR.iterdir() if p.is_dir()}
-        if BIN_DIR.exists():
-            for bin_file in BIN_DIR.iterdir():
+        installed = {p.name for p in self.install_dir.iterdir() if p.is_dir()}
+        if self.bin_dir.exists():
+            for bin_file in self.bin_dir.iterdir():
                 if bin_file.is_dir() and not bin_file.is_symlink():
                     continue
                 # On Windows we have shims like <name>.bat -> installed files; check stem
@@ -1748,7 +1785,14 @@ class Anvil:
                         Colors.print(f"Failed to remove binary: {bin_file.name} ({e})", Colors.WARNING)
         Colors.print("Housekeeping complete.", Colors.OKGREEN)
 
-    def forge(self, target: str, msvc_runtime: Optional[str] = None, force_pic: Optional[bool] = None, check_release: bool = False) -> None:
+    def forge(
+        self,
+        target: str,
+        msvc_runtime: Optional[str] = None,
+        force_pic: Optional[bool] = None,
+        check_release: bool = False,
+        release_api_base: Optional[str] = None,
+    ) -> None:
         """
         Target can be:
         1. A package name in the index (e.g., 'htop')
@@ -1817,18 +1861,22 @@ class Anvil:
         # Prebuilt releases are opt-in only.
         if check_release:
             release_target = url or name
-            if check_for_release(release_target):
+            if check_for_release(
+                release_target,
+                install_dir=self.install_dir,
+                api_base=release_api_base,
+            ):
                 Colors.print(f"Platform-matching release found for {name}; skipping build.", Colors.OKGREEN)
                 return
 
-        build_path = BUILD_DIR / name
-        install_path = INSTALL_DIR / name
-        if not is_within(BUILD_DIR, build_path) or not is_within(INSTALL_DIR, install_path):
+        build_path = self.build_dir / name
+        install_path = self.install_dir / name
+        if not is_within(self.build_dir, build_path) or not is_within(self.install_dir, install_path):
             Colors.print(f"Refusing to use paths outside Anvil's directories for '{name}'.", Colors.FAIL)
             return
 
         if build_path.exists():
-            safe_rmtree(build_path, allowed_parent=BUILD_DIR)
+            safe_rmtree(build_path, allowed_parent=self.build_dir)
         build_path.mkdir(parents=True)
 
         # Fetch Source
@@ -1856,7 +1904,7 @@ class Anvil:
         # Build
         Colors.print("Forging (Building)...", Colors.OKBLUE)
         if install_path.exists():
-            safe_rmtree(install_path, allowed_parent=INSTALL_DIR)
+            safe_rmtree(install_path, allowed_parent=self.install_dir)
         install_path.mkdir(parents=True, exist_ok=True)
 
         # Prepare a platform-sensitive build env for all build steps so
@@ -1904,7 +1952,7 @@ class Anvil:
         self._link_binaries(install_path, binaries)
 
         # Cleanup
-        safe_rmtree(build_path, allowed_parent=BUILD_DIR)
+        safe_rmtree(build_path, allowed_parent=self.build_dir)
         Colors.print(f"Successfully forged {name}!", Colors.OKGREEN)
         # If we installed from a git repo (URL or local git with a remote) and that remote
         # isn't in the local index yet, auto-submit it to produce a PR for maintainers.
@@ -1963,7 +2011,7 @@ class Anvil:
             if src.name.startswith("."):
                 continue
 
-            dest = BIN_DIR / src.name
+            dest = self.bin_dir / src.name
             Colors.print(f"Linking {src.name}...", Colors.OKBLUE)
             if os.name == 'nt':
                 # Windows shim. Quote the target so paths containing spaces work.
@@ -1971,7 +2019,7 @@ class Anvil:
                 # command name resolves; extensionless targets keep their name.
                 suffix = src.suffix.lower()
                 if suffix in ('.exe', '.bat', '.cmd'):
-                    bat_dest = BIN_DIR / (src.stem + ".bat")
+                    bat_dest = self.bin_dir / (src.stem + ".bat")
                 else:
                     bat_dest = Path(str(dest) + ".bat")
                 if not self._remove_existing_link(bat_dest):
@@ -2043,9 +2091,9 @@ class Anvil:
         except ValidationError as e:
             Colors.print(f"Refusing unsafe package name: {e}", Colors.FAIL)
             return
-        install_path = INSTALL_DIR / validated
-        if not is_within(INSTALL_DIR, install_path):
-            Colors.print(f"Refusing to uninstall outside {INSTALL_DIR}: {validated}", Colors.FAIL)
+        install_path = self.install_dir / validated
+        if not is_within(self.install_dir, install_path):
+            Colors.print(f"Refusing to uninstall outside {self.install_dir}: {validated}", Colors.FAIL)
             return
         if not install_path.exists():
             Colors.print(f"Package '{validated}' is not installed.", Colors.FAIL)
@@ -2056,7 +2104,7 @@ class Anvil:
 
         # 1. Remove linked binaries
         count = 0
-        for bin_file in BIN_DIR.iterdir():
+        for bin_file in self.bin_dir.iterdir():
             if bin_file.is_dir() and not bin_file.is_symlink():
                 continue
 
@@ -2082,7 +2130,7 @@ class Anvil:
                 Colors.print(f"Error checking {bin_file.name}: {e}", Colors.WARNING)
 
         # 2. Remove package directory
-        safe_rmtree(install_path, allowed_parent=INSTALL_DIR)
+        safe_rmtree(install_path, allowed_parent=self.install_dir)
         Colors.print(f"Successfully uninstalled {validated}.", Colors.OKGREEN)
 
 def main() -> None:
@@ -2151,7 +2199,7 @@ def main() -> None:
         else:
             parser.print_help()
     elif args.command == "list":
-        for p in INSTALL_DIR.iterdir():
+        for p in anvil.install_dir.iterdir():
             print(p.name)
     elif args.command == "housekeeping":
         anvil.housekeeping()

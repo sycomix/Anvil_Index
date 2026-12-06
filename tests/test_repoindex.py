@@ -1,9 +1,8 @@
-"""RepoIndex normalization, schema migration and health-check tests."""
+"""RepoIndex normalization, schema migration and real health-check tests."""
 import shutil
 import sqlite3
+import subprocess
 import unittest
-from pathlib import Path
-from unittest import mock
 
 import anvil
 from anvil import RepoIndex
@@ -33,19 +32,15 @@ class TestNormalizeUrl(unittest.TestCase):
 class TestIndexHealth(unittest.TestCase):
     def setUp(self) -> None:
         self.anvil = TempAnvilRoot(self)
-        self.index = RepoIndex()
-        import subprocess
-
+        self.index = RepoIndex(index_dir=self.anvil.index)
         subprocess.run(["git", "init"], cwd=self.anvil.index, check=True, capture_output=True, text=True)
 
     def test_faithful_clone_layout_is_healthy(self) -> None:
-        for name in (
-            "submissions", "scripts", "tests", "examples", ".github",
-        ):
+        for name in ("submissions", "scripts", "tests", "examples", ".github"):
             (self.anvil.index / name).mkdir(exist_ok=True)
         for name in (
             "README.md", "anvil.py", "install.sh", "install.bat", "requirements.txt",
-            "requirements-dev.txt", "mypy.ini", ".gitignore", "LICENSE",
+            "requirements-dev.txt", "mypy.ini", ".gitignore",
         ):
             (self.anvil.index / name).write_text("fixture\n", encoding="utf-8")
         ok, issues = self.index.check()
@@ -76,16 +71,22 @@ class TestIndexHealth(unittest.TestCase):
         self.assertTrue(any("junk.txt" in issue for issue in issues))
 
     def test_non_work_tree_is_reported(self) -> None:
-        with mock.patch("anvil.run_argv", return_value="false"):
-            ok, issues = self.index.check()
+        bad = self.anvil.tmp / "not-a-work-tree"
+        bad.mkdir()
+        (bad / ".git").write_text("this is not a git directory\n", encoding="utf-8")
+        index = RepoIndex(index_dir=bad)
+        ok, issues = index.check()
         self.assertFalse(ok)
-        self.assertTrue(any("work tree" in issue for issue in issues))
+        self.assertTrue(
+            any("rev-parse" in issue or "work tree" in issue for issue in issues),
+            issues,
+        )
 
 
 class TestLocalAddIntegrity(unittest.TestCase):
     def setUp(self) -> None:
         self.anvil = TempAnvilRoot(self)
-        self.index = RepoIndex()
+        self.index = RepoIndex(index_dir=self.anvil.index)
 
     def test_new_entry_is_added_once(self) -> None:
         self.assertTrue(self.index.add_local("hello", "https://github.com/user/hello.git"))
@@ -112,7 +113,7 @@ class TestSchemaMigration(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        RepoIndex()
+        RepoIndex(index_dir=holder.index)
 
         conn = sqlite3.connect(db_path)
         columns = [row[1] for row in conn.execute("PRAGMA table_info(repositories)").fetchall()]

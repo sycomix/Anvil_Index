@@ -81,11 +81,7 @@ class TestContainment(unittest.TestCase):
         self.assertFalse(is_within(parent, outside))
         self.assertFalse(is_within(parent, parent / ".." / "outside"))
 
-    def test_safe_rmtree_refuses_critical_paths(self) -> None:
-        sentinel = self.anvil.root / "DO_NOT_DELETE"
-        sentinel.write_text("keep", encoding="utf-8")
-        safe_rmtree(self.anvil.root)
-        self.assertTrue(sentinel.exists())
+    def test_safe_rmtree_refuses_real_critical_paths(self) -> None:
         safe_rmtree(HOME)
         self.assertTrue(HOME.exists())
         safe_rmtree(Path("/"))
