@@ -6,18 +6,18 @@ on:
       - '**'
   pull_request:
     branches:
-      - '**' 
+      - '**'
 
 jobs:
   checks:
-    name: "Static checks & ai-rules"
+    name: "Static checks and unit tests"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
@@ -29,5 +29,5 @@ jobs:
       - name: Run mypy
         run: mypy
 
-      - name: Run ai-rules compliance test
-        run: python -m unittest tests.test_ai_rules_compliance.TestAiRulesCompliance.test_no_banned_patterns_in_production
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t . -v
