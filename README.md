@@ -1,185 +1,205 @@
-Windows (Command Prompt)Run the following command:curl -L -o install.bat [https://raw.githubusercontent.com/sycomix/Anvil_Index/main/install.bat](https://raw.githubusercontent.com/sycomix/Anvil_Index/main/install.bat) && install.bat
-Note: After installation, you may need to restart your terminal to ensure anvil is in your PATH.🛠 UsageCore Commands1. Forge (Install) a PackageDownloads source code, compiles it, and links binaries to your path.anvil forge hello-anvil 2. Search for PackagesSearches your local "hammers" (package repositories) for formulas matching the term.anvil search htop 3. Uninstall a PackageRemoves the package directory and unlinks executables.anvil uninstall hello-anvil 4. Update AnvilUpdates the central index and pulls changes for all local hammers.anvil update
-Anvil Package Manager
+# Anvil
 
-Anvil is a decentralized, source-based package manager designed to work across macOS, Linux, Windows, and Android (via Termux). Instead of shipping pre-built binaries, Anvil "forges" packages from source repositories so builds are tailored to each environment.
+Anvil is a small, source-based package manager. It clones or copies a project,
+detects its build system, runs the project's build steps into
+`~/.anvil/opt/<name>`, and links the resulting executables into
+`~/.anvil/bin`.
 
-Quick Install
+Anvil is deliberately simple and standard-library-only (`anvil.py`). It works
+on Linux, macOS, Windows, and Android/Termux when the project's own toolchain is
+available.
 
-Unix (macOS, Linux, Android/Termux)
+## Trust model: read this before forging
+
+Forging a package executes the **package author's build instructions**. An
+`anvil.json` file, `Makefile`, `CMakeLists.txt`, or any other detected build
+system can run arbitrary commands as your user. Treat a formula like source
+code: read it before you forge it. Anvil does not sandbox package builds.
+
+Anvil-internal operations (git clone/pull, package-manager dependency
+installation, archive extraction, and filesystem cleanup) use argv lists
+without a shell. Shell execution is reserved for package-author build steps.
+
+## Installation
+
+Unix (macOS, Linux, Android/Termux):
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sycomix/Anvil_Index/main/install.sh | bash
 ```
 
-Windows (PowerShell)
+Windows (PowerShell):
+
 ```powershell
 Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/sycomix/Anvil_Index/main/install.bat -OutFile install.bat; ./install.bat
 ```
 
-Windows (CMD)
+Windows (CMD):
+
 ```bat
 curl -L -o install.bat https://raw.githubusercontent.com/sycomix/Anvil_Index/main/install.bat && install.bat
 ```
 
-Note: You may need to restart your terminal or re-open your shell for PATH changes to take effect.
+Restart your terminal after installation so `~/.anvil/bin` is on `PATH`.
 
-Usage
--------
-Core commands:
--- Forge (install from Index, URL, or local path):
+## Usage
+
 ```bash
-python anvil.py forge ./path-to-repo
+python anvil.py forge ./path/to/repo
 python anvil.py forge https://github.com/user/repo.git
+python anvil.py forge hello-anvil          # name from the local index
 ```
-CLI options:
-- Override MSVC runtime for the forge command:
+
+### Commands
+
+| Command | Description |
+| --- | --- |
+| `anvil forge TARGET` | Build from an index name, Git URL, or local directory. |
+| `anvil submit URL` | Add a repository to the local index and print a PR link. |
+| `anvil search QUERY` | Search package names and descriptions. |
+| `anvil uninstall NAME` | Remove the install directory and its links. |
+| `anvil update` | Pull the latest central index. |
+| `anvil list` | List installed packages. |
+| `anvil index check` | Check the local index clone and database health. |
+| `anvil index repair` | Reclone the local index. |
+| `anvil housekeeping` | Clear the build directory and orphaned bin links. |
+
+### `forge` flags
+
+- `--msvc-runtime MD|MT` — override the MSVC runtime on Windows.
+- `--force-pic` — add `-fPIC` to POSIX builds.
+- `--prebuilt-release` (alias `--release`) — **opt in** to downloading a
+  prebuilt GitHub release asset instead of building from source.
+- `--no-release-check` — accepted for compatibility; source builds are already
+  the default.
+
+Source forging is the default. A plain `forge` never silently substitutes a
+prebuilt binary. When `--prebuilt-release` is used, Anvil requires an exact OS
+and architecture match in the asset name, verifies a published checksum or
+digest when one exists, and plainly warns when no integrity data is available.
+Archive entries that escape the install prefix are rejected.
+
+## Build detection precedence
+
+`AutoBuilder` checks project files in this order. The first match wins:
+
+1. `anvil.json` (explicit formula)
+2. `pyproject.toml`
+3. `setup.py`
+4. `requirements.txt`
+5. `CMakeLists.txt`
+6. `configure` (Autotools)
+7. `Makefile`, `GNUmakefile`, or `makefile`
+8. `Cargo.toml`
+9. Go (`go.mod`, `main.go`, or `*.go`)
+10. `package.json`
+11. `build.ninja`
+12. `meson.build`
+13. `*.gemspec`
+14. `Package.swift`
+15. `SConstruct`
+16. `build.gradle` / `gradlew`
+17. `WORKSPACE` / `BUILD` (Bazel)
+18. `*.csproj`
+19. `build.zig` / `zig.toml`
+20. `pom.xml`
+21. Archives (`*.tar.*`, `*.zip`, `*.7z`)
+22. Mercurial (`.hg`)
+23. Subversion (`.svn`)
+24. Fallback: copy the source tree as-is.
+
+CMake intentionally wins over a Makefile because Makefiles are commonly
+generated by CMake. Python packaging metadata intentionally wins over a bare
+`requirements.txt`.
+
+## Formula format (`anvil.json`)
+
+```json
+{
+  "name": "hello-anvil",
+  "binaries": ["hello-anvil"],
+  "build_dependencies": ["cmake"],
+  "dependencies": ["ncurses"],
+  "build": {
+    "common": [
+      "python make_bin.py {PREFIX}"
+    ],
+    "windows": [
+      "python make_bin.py {PREFIX}"
+    ]
+  }
+}
+```
+
+- `build` may be a list (legacy common steps) or an object with `common` and
+  platform sections (`windows`, `macos`/`darwin`, `linux`, `android`).
+- A matching platform section **replaces** `common`; it does not extend it. If
+  no platform section matches, `common` is used.
+- `{PREFIX}` is replaced with the quoted install prefix, so prefixes containing
+  spaces work. Formula authors should still quote paths they add themselves.
+- `binaries` lists executable names to search for recursively after the build.
+- `build_dependencies` are validated conservative package names and installed
+  through the system package manager (apt, Homebrew, or Chocolatey).
+- `dependencies` are **not** installed automatically. Anvil warns instead of
+  silently ignoring them. Install them with your system package manager or move
+  them to `build_dependencies` when that is appropriate.
+- `msvc_runtime` (`MD`/`MT`) and `force_pic` (`true`/`false`) are optional
+  per-formula overrides.
+
+A runnable local example lives in
+[`examples/hello-anvil`](examples/hello-anvil). From the repository root:
+
 ```bash
-python anvil.py forge --msvc-runtime MD ./path-to-repo
+python anvil.py forge ./examples/hello-anvil
 ```
-- Force -fPIC on POSIX builds:
-```bash
-python anvil.py forge --force-pic ./path-to-repo
-```
-- Submit a hammer (adds to local index and generates a PR link):
-```bash
-python anvil.py submit https://github.com/user/hammer.git
-```
-- Update the local index from the cloned central index:
-```bash
-python anvil.py update
-```
-- Process PR-ready JSON submissions locally:
+
+## Submissions and the central index
+
+`index.db` is tracked in this repository because the submission bot
+(`.github/workflows/process_submissions.yml`) updates and commits it. Do not
+hand-edit `index.db`; submit a JSON file instead.
+
+Run the ingestion script locally with:
+
 ```bash
 python scripts/update_index.py
 ```
-- Housekeeping (clean build dir, orphaned bins):
+
+Submission rules:
+
+- `name` must be a safe single path component.
+- `url` must use an allowed scheme (`https`, `http`, `ssh`, `git`, `file`, or
+  the `git@host:path` form) and have a host and path.
+- A new name is inserted with the same schema the client uses, including
+  `normalized_url` and its index.
+- A same-name/same-normalized-URL resubmission updates the description.
+- A same-name/different-URL submission is rejected.
+- A different-name/same-normalized-URL submission is rejected.
+- Invalid submissions stay in `submissions/` with a clear log message so they
+  can be corrected.
+
+## Directory layout
+
+- `~/.anvil/bin` — symlinks on Unix, `.bat` shims on Windows.
+- `~/.anvil/opt` — installed packages.
+- `~/.anvil/build` — temporary build directories.
+- `~/.anvil/index` — local clone of the central index and its `index.db`.
+
+## Development
+
 ```bash
-python anvil.py housekeeping
+python -m pip install -r requirements-dev.txt
+python -m mypy
+python -m unittest discover -s tests -t . -v
 ```
 
-Supported Build Systems
------------------------
-Anvil's `AutoBuilder` detects common build systems automatically and generates a reasonable build plan. Supported systems include (but are not limited to):
-- anvil.json (explicit formula)
-- Python: `setup.py`, `requirements.txt`, `pyproject.toml`
-- Rust: `Cargo.toml` (library vs binary handling, workspaces supported)
-- Go: `go.mod` and `main.go` detection
-- Node: `package.json`
-- Java: `pom.xml` (Maven) and Gradle (`build.gradle`/`gradlew`)
-- C/C++: `Makefile`, `CMakeLists.txt`, `meson.build`
+CI runs mypy and the unit-test suite on every push and pull request.
 
-Makefiles & Platform Notes
--------------------------
-- The AutoBuilder detects common Makefile filenames (`Makefile`, `GNUmakefile`, `makefile`).
-- If `make` is present on PATH the builder runs `make` followed by `make install PREFIX="{PREFIX}"` and `make install DESTDIR="{PREFIX}"` as it increases compatibility.
-- On Windows, the detection will try `mingw32-make` and `nmake` if `make` is not found. Users should install appropriate build tools (MSYS2/MinGW or Visual Studio) if building native projects on Windows.
- 	- Note: To avoid linker/runtime mismatches when a project builds transitive C/C++ components (e.g., Rust crates calling into C/C++ libraries), Anvil will default MSVC builds to use the dynamic CRT (/MD) by setting the build environment and passing the corresponding CMake flag, which reduces errors caused by mixing static and dynamic CRTs across multi-stage builds.
-  
-	- Optional environment knobs:
-		- `ANVIL_MSVC_RUNTIME`: Override CRT selection on Windows. Set to `MD` (default) for dynamic CRT or `MT` for static CRT to match specific projects.
-		- `ANVIL_FORCE_PIC`: On macOS/Linux, set to `1` to append `-fPIC` to `CFLAGS`/`CXXFLAGS` for PIC builds. This helps when building shared libraries that must be position-independent.
-- .NET: `*.csproj` -> `dotnet publish`
-- Zig: `build.zig`
-- Bazel: `WORKSPACE`/`BUILD` files
-- Archives: `*.tar.*`, `*.zip`, `*.7z`
+## Known limitations
 
-Examples & Formulas
---------------------
-An example `anvil.json` formula (preferred when present in repo):
-```json
-{
-	"name": "htop",
-	"version": "3.2.0",
-	"url": "https://github.com/htop-dev/htop.git",
-	"type": "git",
-	"dependencies": ["ncurses"],
-	"binaries": ["htop"],
-	"build": {
-		"common": [
-			"./autogen.sh",
-			"./configure --prefix={PREFIX}",
-			"make",
-			"make install"
-		],
-		"windows": [
-			"cmake -G \"MinGW Makefiles\" .",
-			"mingw32-make"
-		]
-	}
-}
-```
-
-Go example
-```bash
-# Build/create a Go binary
-python anvil.py forge https://github.com/user/go-app.git
-```
-
-Local git repo example (auto-submit)
-```bash
-# If a local directory is a git repo with a remote origin, forging it will auto-submit
-python anvil.py forge ./submissions/hello-git
-```
-
-Developer Notes
----------------
-- Entry point: `anvil.py` (Anvil class orchestrates CLI and operations)
-- Index DB: `index.db` under `~/.anvil/index/index.db`. `RepoIndex` manages cloning and DB creation.
-- AutoBuilder: heuristics in `AutoBuilder.detect` prefer `anvil.json` then try common project files. When adding new build types, add a minimal detection block and include a `submissions/` example for testing.
- - Examples: `submissions/hello-make/` is a sample Makefile-based project that shows how to write an `anvil.json` and a simple Makefile using `DESTDIR` to install into Anvil's `opt` folder, and can be used for local validation.
- - Auto-submission: When an install is performed from a Git repository (via a URL or a local Git repo with a remote origin), Anvil will automatically add the repo to the local index and print a PR link so you can submit it to the central index for approval. This only happens if the remote URL is not already in the index.
-	- Note: By default, Anvil will auto-submit any installed repository not already present in the index. You may opt out by setting the `ANVIL_AUTO_SUBMIT` environment variable to `0` or `false` (e.g., `export ANVIL_AUTO_SUBMIT=0` on Unix shells or `setx ANVIL_AUTO_SUBMIT 0` on Windows). See also URL normalization below.
-	- URL normalization: Anvil normalizes repository URLs for comparison (converting `git@host:user/repo.git` to `https://host/user/repo`, stripping `.git`, and normalizing host case) to avoid duplicates across different URL formats. This means `git@github.com:user/repo.git` and `https://github.com/user/repo` are treated as the same repository for indexing purposes.
-- Tests: N/A — use `python anvil.py forge` against example projects for manual verification.
-
-Contributing
-------------
-1. Add an example `anvil.json` in `submissions/` when introducing new build detection.
-2. Use `python anvil.py forge` to test builds locally.
-3. Use `python scripts/update_index.py` to ingest `submissions/*.json` into `index.db`.
-
-Repository Management ("Hammers")Anvil uses "Hammers" (similar to Taps in Homebrew) to store package formulas.List available repositories in the Central Index:anvil repos
-Add a new Hammer:# From the central index (by name)
-anvil hammer games
-
-# From a specific Git URL
-
-anvil hammer my-repo [https://github.com/user/my-anvil-formulas.git](https://github.com/user/my-anvil-formulas.git)
-Remove a Hammer:anvil unhammer games
-📦 Creating a Custom Package (Formula)Packages in Anvil are simple JSON files located in ~/.anvil/hammers/<repo_name>/.Example Formula (htop.json){
-"name": "htop",
-"version": "3.2.0",
-"description": "Interactive process viewer",
-"url": "[https://github.com/htop-dev/htop.git](https://github.com/htop-dev/htop.git)",
-"type": "git",
-"dependencies": ["ncurses"],
-"binaries": ["htop"],
-"build": {
-"common": [
-"./autogen.sh",
-"./configure --prefix={PREFIX}",
-"make",
-"make install"
-],
-"android": [
-"./autogen.sh",
-"./configure --prefix={PREFIX} --host=aarch64-linux-android",
-"make",
-"make install"
-],
-"windows": [
-"cmake -G \"MinGW Makefiles\" .",
-"mingw32-make"
-]
-}
-}
-build: A list of shell commands to run.{PREFIX}: Automatically replaced with the installation path (~/.anvil/opt/<name>).binaries: List of executables to symlink into ~/.anvil/bin. Anvil searches recursively for these filenames after the build completes.🌐 The Central IndexAnvil maintains a central database of trusted repositories (index.db).Submitting Your RepositoryIf you have created a collection of formulas (a Hammer), you can submit it to the central index so others can easily discover it.Run the submit command:anvil submit my-hammer [https://github.com/username/my-hammer](https://github.com/username/my-hammer) "A collection of retro games"
-Open the Pull Request:Anvil will generate a URL in your terminal. Open it in your browser to automatically create a Pull Request against the Anvil Index.Approval:Once approved by maintainers, your repository will be added to the index.db and distributed to all users via anvil update.📂 Directory Structure~/.anvil/bin: Symlinks (Unix) or Batch shims (Windows) for executables.~/.anvil/opt: Where packages are installed.~/.anvil/hammers: Git repositories containing package formulas.~/.anvil/build: Temporary build directory.~/.anvil/index: Local copy of the central repository index.
-
-## Rust Libraries
-
-If a repository is a Rust library (non-binary crate), Anvil will run `cargo build --release` and copy the built library artifacts into `~/.anvil/opt/<package>/lib` (e.g., `.rlib`, `.so`, `.dylib`, `.dll`, or `.a`). Binaries are not installed via `cargo install` for library-only crates.
-
-## Housekeeping
-
-Use the `anvil housekeeping` command to remove temporary build directories and clean up orphaned binaries in `~/.anvil/bin` that do not correspond to installed packages. This is useful after failed builds or when iterating on formulas locally.
+- Package builds are not sandboxed; forging is a trust decision.
+- System package-manager dependency installation is platform-specific and is
+  only exercised with mocks in the test suite.
+- Platform build sections replace `common` rather than extending it.
+- Prebuilt release assets without published checksums/digests cannot be
+  verified; Anvil warns and only proceeds after explicit opt-in.
