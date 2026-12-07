@@ -1,0 +1,9 @@
+{
+  "name": "hello-anvil",
+  "binaries": ["hello-anvil"],
+  "build": {
+    "common": [
+      "python make_bin.py {PREFIX}"
+    ]
+  }
+}
